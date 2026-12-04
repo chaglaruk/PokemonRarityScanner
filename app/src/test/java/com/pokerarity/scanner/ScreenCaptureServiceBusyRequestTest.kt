@@ -1,5 +1,6 @@
 package com.pokerarity.scanner
 
+import android.app.Activity
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -8,6 +9,7 @@ import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.media.ImageReader
 import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Looper
 import android.os.Handler
 import com.pokerarity.scanner.service.OverlayService
@@ -29,9 +31,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
@@ -50,12 +55,7 @@ class ScreenCaptureServiceBusyRequestTest {
     }
 
     private fun installProjection() {
-        // Fake only the platform consent token; exercise the real receiver and capture callbacks.
-        @Suppress("UNCHECKED_CAST")
-        val tokenClass = Class.forName("android.media.projection.IMediaProjection") as Class<Any>
-        val projection = ReflectionHelpers.callConstructor(MediaProjection::class.java,
-            ClassParameter.from(Context::class.java, service),
-            ClassParameter.from(tokenClass, ReflectionHelpers.createNullProxy(tokenClass)))
+        val projection = simulatedProjection(service)
         val reader = ImageReader.newInstance(64, 64, PixelFormat.RGBA_8888, 2)
         val display = (service.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
             .createVirtualDisplay("capture-test", 64, 64, 160, reader.surface, 0)
@@ -68,6 +68,38 @@ class ScreenCaptureServiceBusyRequestTest {
     @After fun destroy() {
         service.onDestroy()
         ScanRequests.resetForTest()
+    }
+
+    @Test
+    @Config(shadows = [ConsentResultProjectionShadow::class])
+    fun freshGrantedProjectionRestartsScannerAfterNotificationStop() {
+        val beforeStop = (ScanRequests.coordinator.acceptRequest(RequestOrigin.USER)
+            as RequestAcceptance.Accepted).token
+        service.onStartCommand(Intent(ScreenCaptureService.ACTION_STOP_SCANNER), 0, 1)
+        assertEquals(TerminalOutcome.STOPPED, ScanRequests.coordinator.snapshot(beforeStop)?.terminalOutcome)
+        service.onDestroy()
+        service = Robolectric.buildService(ScreenCaptureService::class.java).create().get()
+
+        service.onStartCommand(Intent().apply {
+            putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        }, 0, 2)
+        assertTrue(ScanRequests.coordinator.isStopped)
+        service.onDestroy()
+        service = Robolectric.buildService(ScreenCaptureService::class.java).create().get()
+
+        val granted = Intent().apply {
+            putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, Activity.RESULT_OK)
+            putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, Intent(TEST_PROJECTION_RESULT))
+        }
+        service.onStartCommand(granted, 0, 3)
+        assertFalse(ScanRequests.coordinator.isStopped)
+        val resumed = (ScanRequests.coordinator.acceptRequest(RequestOrigin.USER)
+            as RequestAcceptance.Accepted).token
+        assertTrue(resumed.projectionEpoch > beforeStop.projectionEpoch)
+        assertFalse(ScanRequests.coordinator.hasPublicationRights(beforeStop))
+
+        service.onStartCommand(granted, 0, 4)
+        assertTrue(ScanRequests.coordinator.isLiveRequest(resumed))
     }
 
     // ── Phase 2F: request-ownership extensions (behavior preserved, now owned) ──
@@ -322,4 +354,26 @@ class ScreenCaptureServiceBusyRequestTest {
     private fun completedSequences() = shadowOf(service.application).broadcastIntents.count {
         it.action == ScreenCaptureService.ACTION_SCREENSHOT_READY
     }
+}
+
+private const val TEST_PROJECTION_RESULT = "com.pokerarity.scanner.test.PROJECTION_RESULT"
+
+@Implements(MediaProjectionManager::class)
+class ConsentResultProjectionShadow {
+    @Implementation
+    fun getMediaProjection(resultCode: Int, resultData: Intent): MediaProjection? =
+        if (resultCode == Activity.RESULT_OK && resultData.action == TEST_PROJECTION_RESULT) {
+            simulatedProjection(RuntimeEnvironment.getApplication())
+        } else null
+}
+
+private fun simulatedProjection(context: Context): MediaProjection {
+    // Substitute Android's projection object only inside the JVM test.
+    @Suppress("UNCHECKED_CAST")
+    val type = Class.forName("android.media.projection.IMediaProjection") as Class<Any>
+    return ReflectionHelpers.callConstructor(
+        MediaProjection::class.java,
+        ClassParameter.from(Context::class.java, context),
+        ClassParameter.from(type, ReflectionHelpers.createNullProxy(type))
+    )
 }
