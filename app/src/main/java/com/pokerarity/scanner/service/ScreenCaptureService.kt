@@ -263,7 +263,7 @@ class ScreenCaptureService : Service() {
         }
 
         if (mediaProjection == null || imageReader == null || virtualDisplay == null) {
-            setupProjection(resultCode, resultData)
+            setupProjection(resultCode, resultData, startScannerSession = true)
         } else {
             Log.d(TAG, "onStartCommand: projection already active")
             triggerAutoCaptureIfNeeded("existing_projection")
@@ -279,7 +279,11 @@ class ScreenCaptureService : Service() {
 
     // ── MediaProjection setup ────────────────────────────────────────────
 
-    private fun setupProjection(resultCode: Int, resultData: Intent) {
+    private fun setupProjection(
+        resultCode: Int,
+        resultData: Intent,
+        startScannerSession: Boolean = false
+    ) {
         try {
             val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager ?: return
             val projection = mgr.getMediaProjection(resultCode, resultData)
@@ -314,6 +318,10 @@ class ScreenCaptureService : Service() {
                 null, handler
             )
 
+            val coordinator = ScanRequests.coordinator
+            if (startScannerSession && virtualDisplay != null && coordinator.isStopped) {
+                coordinator.onScannerLifecycle(started = true)
+            }
             Log.d(TAG, "Projection ready: ${width}x${height} @ ${density}dpi")
             triggerAutoCaptureIfNeeded("setup_projection")
         } catch (e: Exception) {
